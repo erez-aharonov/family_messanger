@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing Git tag to publish
+        required: true
+        default: v0.2.0
 
 permissions:
   contents: write
@@ -26,8 +32,9 @@ jobs:
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "${RELEASE_TAG}" \
             build/app/outputs/flutter-apk/app-release.apk \
-            --title "Family Messenger ${GITHUB_REF_NAME}" \
+            --title "Family Messenger ${RELEASE_TAG}" \
             --notes "Download and install the Android APK on your phone."
