@@ -31,3 +31,27 @@ adb install -r build\app\outputs\flutter-apk\app-release.apk
 
 The generated release APK uses Flutter's debug signing configuration. Create a
 release signing key before distributing through an app store.
+
+## Firebase installation records
+
+The app can store one installation record per verified phone number in
+Firestore. It requires:
+
+1. A Firebase project with Android configured for this app.
+2. Phone Authentication enabled in Firebase Authentication.
+3. An Android app package name of `com.familymessenger.family_messenger`.
+4. `android/app/google-services.json` downloaded from Firebase.
+
+Install records are written to `installed_users/{firebaseUid}` and contain:
+
+- Verified phone number
+- Firebase UID
+- Installation timestamp
+- Last-seen timestamp
+- Android platform
+
+Deploy the included rules with:
+
+```powershell
+firebase deploy --only firestore:rules
+```

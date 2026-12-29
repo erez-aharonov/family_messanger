@@ -25,6 +25,6 @@ void main() {
 
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
-    expect(find.text('No account connected'), findsOneWidget);
+    expect(find.text('Cloud account is not configured'), findsOneWidget);
   });
 }

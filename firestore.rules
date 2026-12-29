@@ -1,0 +1,21 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /installed_users/{uid} {
+      allow create, update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'phoneNumber',
+          'firebaseUid',
+          'installedAt',
+          'lastSeenAt',
+          'platform'
+        ])
+        && request.resource.data.firebaseUid == uid
+        && request.resource.data.phoneNumber is string
+        && request.resource.data.platform == 'android';
+      allow read: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}

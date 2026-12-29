@@ -1,7 +1,20 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 
-void main() {
-  runApp(const FamilyMessengerApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  bool firebaseReady = false;
+  try {
+    await Firebase.initializeApp();
+    firebaseReady = true;
+  } catch (_) {
+    firebaseReady = false;
+  }
+
+  runApp(FamilyMessengerApp(firebaseReady: firebaseReady));
 }
 
 const _ink = Color(0xFF19352E);
@@ -10,7 +23,12 @@ const _muted = Color(0xFF89958F);
 const _canvas = Color(0xFFF7F8F5);
 
 class FamilyMessengerApp extends StatelessWidget {
-  const FamilyMessengerApp({super.key});
+  const FamilyMessengerApp({
+    super.key,
+    this.firebaseReady = false,
+  });
+
+  final bool firebaseReady;
 
   @override
   Widget build(BuildContext context) {
@@ -29,7 +47,7 @@ class FamilyMessengerApp extends StatelessWidget {
         ),
         fontFamily: 'Roboto',
       ),
-      home: const MessengerHome(),
+      home: MessengerHome(firebaseReady: firebaseReady),
     );
   }
 }
@@ -69,7 +87,12 @@ class FamilyChat {
 }
 
 class MessengerHome extends StatefulWidget {
-  const MessengerHome({super.key});
+  const MessengerHome({
+    super.key,
+    this.firebaseReady = false,
+  });
+
+  final bool firebaseReady;
 
   @override
   State<MessengerHome> createState() => _MessengerHomeState();
@@ -427,10 +450,245 @@ class _MessengerHomeState extends State<MessengerHome> {
   }
 
   Widget _buildSettingsPage() {
-    return const _EmptyState(
-      icon: Icons.settings_outlined,
-      title: 'No account connected',
-      detail: 'Account settings will appear here once sign-in is available.',
+    return _AccountSettings(firebaseReady: widget.firebaseReady);
+  }
+}
+
+class _AccountSettings extends StatefulWidget {
+  const _AccountSettings({required this.firebaseReady});
+
+  final bool firebaseReady;
+
+  @override
+  State<_AccountSettings> createState() => _AccountSettingsState();
+}
+
+class _AccountSettingsState extends State<_AccountSettings> {
+  final _phoneController = TextEditingController();
+  final _codeController = TextEditingController();
+  String? _verificationId;
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _phoneController.dispose();
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  String _normalizePhone(String value) {
+    final digits = value.replaceAll(RegExp(r'[^\d+]'), '');
+    if (digits.startsWith('+')) return digits;
+    return '+$digits';
+  }
+
+  Future<void> _saveInstallation(User user) async {
+    final phoneNumber = user.phoneNumber ?? _normalizePhone(_phoneController.text);
+    await FirebaseFirestore.instance.collection('installed_users').doc(user.uid).set({
+      'phoneNumber': phoneNumber,
+      'firebaseUid': user.uid,
+      'installedAt': FieldValue.serverTimestamp(),
+      'lastSeenAt': FieldValue.serverTimestamp(),
+      'platform': 'android',
+    }, SetOptions(merge: true));
+  }
+
+  Future<void> _sendCode() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+
+    final phone = _normalizePhone(_phoneController.text.trim());
+    if (phone.length < 8) {
+      setState(() {
+        _busy = false;
+        _error = 'Enter a valid phone number with country code.';
+      });
+      return;
+    }
+
+    await FirebaseAuth.instance.verifyPhoneNumber(
+      phoneNumber: phone,
+      verificationCompleted: (credential) async {
+        try {
+          final result =
+              await FirebaseAuth.instance.signInWithCredential(credential);
+          if (result.user != null) await _saveInstallation(result.user!);
+          if (mounted) setState(() => _busy = false);
+        } catch (error) {
+          if (mounted) {
+            setState(() {
+              _busy = false;
+              _error = 'Could not complete phone verification.';
+            });
+          }
+        }
+      },
+      verificationFailed: (exception) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = exception.message ?? 'Phone verification failed.';
+        });
+      },
+      codeSent: (verificationId, resendToken) {
+        if (!mounted) return;
+        setState(() {
+          _verificationId = verificationId;
+          _busy = false;
+        });
+      },
+      codeAutoRetrievalTimeout: (verificationId) {
+        _verificationId = verificationId;
+      },
+    );
+  }
+
+  Future<void> _confirmCode() async {
+    final verificationId = _verificationId;
+    if (verificationId == null || _codeController.text.trim().isEmpty) return;
+
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+
+    try {
+      final credential = PhoneAuthProvider.credential(
+        verificationId: verificationId,
+        smsCode: _codeController.text.trim(),
+      );
+      final result =
+          await FirebaseAuth.instance.signInWithCredential(credential);
+      if (result.user != null) await _saveInstallation(result.user!);
+      if (mounted) setState(() => _busy = false);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = 'The verification code is not valid.';
+        });
+      }
+    }
+  }
+
+  Future<void> _signOut() async {
+    await FirebaseAuth.instance.signOut();
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.firebaseReady) {
+      return const _EmptyState(
+        icon: Icons.cloud_off_outlined,
+        title: 'Cloud account is not configured',
+        detail:
+            'Add the Firebase Android configuration to enable phone sign-in and installation storage.',
+      );
+    }
+
+    return StreamBuilder<User?>(
+      stream: FirebaseAuth.instance.authStateChanges(),
+      builder: (context, snapshot) {
+        final user = snapshot.data;
+        if (user != null) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.verified_user_rounded, color: _green, size: 42),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Phone number connected',
+                    style: TextStyle(
+                      color: _ink,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    user.phoneNumber ?? 'Verified phone number',
+                    style: const TextStyle(color: _muted),
+                  ),
+                  const SizedBox(height: 18),
+                  OutlinedButton(
+                    onPressed: _signOut,
+                    child: const Text('Sign out'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        return SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 28),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Connect your phone',
+                style: TextStyle(
+                  color: _ink,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Phone sign-in verifies your number and stores its installation record in Firebase.',
+                style: TextStyle(color: _muted, height: 1.4),
+              ),
+              const SizedBox(height: 18),
+              TextField(
+                controller: _phoneController,
+                keyboardType: TextInputType.phone,
+                enabled: !_busy,
+                decoration: const InputDecoration(
+                  labelText: 'Phone number',
+                  hintText: '+972501234567',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: _busy ? null : _sendCode,
+                child: Text(_busy ? 'Please wait...' : 'Send verification code'),
+              ),
+              if (_verificationId != null) ...[
+                const SizedBox(height: 18),
+                TextField(
+                  controller: _codeController,
+                  keyboardType: TextInputType.number,
+                  enabled: !_busy,
+                  decoration: const InputDecoration(
+                    labelText: 'SMS code',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                FilledButton(
+                  onPressed: _busy ? null : _confirmCode,
+                  child: const Text('Confirm code'),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: Colors.red),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }
