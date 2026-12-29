@@ -55,3 +55,9 @@ Deploy the included rules with:
 ```powershell
 firebase deploy --only firestore:rules
 ```
+
+## Invite family by SMS
+
+Tap the invite button to open the phone's SMS app with a link to the latest
+Android APK release. Choose recipients and send the message. APK releases are
+published by tagging a commit with a `v*` version.

@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -121,6 +123,21 @@ class _MessengerHomeState extends State<MessengerHome> {
       );
   }
 
+  Future<void> _inviteFamily() async {
+    final message = Uri.encodeComponent(
+      'Join me on Family Messenger! Download the Android app here: '
+      'https://github.com/erez-aharonov/family_messanger/releases/latest',
+    );
+    final smsUri = Uri.parse('sms:?body=$message');
+    try {
+      if (!await launchUrl(smsUri, mode: LaunchMode.externalApplication)) {
+        _showNotice('No SMS app is available on this device.');
+      }
+    } on PlatformException {
+      _showNotice('Could not open the SMS app.');
+    }
+  }
+
   void _openChat(FamilyChat chat) {
     setState(() => chat.unread = 0);
     Navigator.of(context).push(
@@ -215,9 +232,7 @@ class _MessengerHomeState extends State<MessengerHome> {
           ),
           IconButton.filledTonal(
             tooltip: 'Invite family',
-            onPressed: () => _showNotice(
-              'Invites will be available when accounts are connected.',
-            ),
+            onPressed: _inviteFamily,
             icon: const Icon(Icons.person_add_alt_1_rounded),
             style: IconButton.styleFrom(
               foregroundColor: _green,
@@ -309,9 +324,7 @@ class _MessengerHomeState extends State<MessengerHome> {
                 initials: '+',
                 color: const Color(0xFFE8F0EB),
                 label: 'Invite',
-                onTap: () => _showNotice(
-                  'Invites will be available when accounts are connected.',
-                ),
+                onTap: _inviteFamily,
                 isInvite: true,
               ),
               ..._chats.where((chat) => chat.online).map(
