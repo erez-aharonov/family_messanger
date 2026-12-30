@@ -2,15 +2,54 @@ import 'package:material_ui/material_ui.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import 'call_repository.dart';
+import 'call_screen.dart';
+import 'chat_repository.dart';
+import 'contact_matching.dart';
+
+const _useFirebaseEmulators = bool.fromEnvironment('USE_FIREBASE_EMULATORS');
+const _firebaseEmulatorHost = String.fromEnvironment(
+  'FIREBASE_EMULATOR_HOST',
+  defaultValue: '10.0.2.2',
+);
+const _emulatorFirebaseOptions = FirebaseOptions(
+  apiKey: 'demo-api-key',
+  appId: '1:1234567890:android:demo',
+  messagingSenderId: '1234567890',
+  projectId: 'demo-family-messenger',
+  storageBucket: 'demo-family-messenger.appspot.com',
+);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   bool firebaseReady = false;
   try {
-    await Firebase.initializeApp();
+    if (_useFirebaseEmulators) {
+      await Firebase.initializeApp(options: _emulatorFirebaseOptions);
+      await FirebaseAuth.instance.useAuthEmulator(_firebaseEmulatorHost, 9099);
+      FirebaseFirestore.instance.useFirestoreEmulator(
+        _firebaseEmulatorHost,
+        8080,
+      );
+      FirebaseFunctions.instanceFor(region: 'me-west1').useFunctionsEmulator(
+        _firebaseEmulatorHost,
+        5001,
+      );
+      FirebaseStorage.instance.useStorageEmulator(
+        _firebaseEmulatorHost,
+        9199,
+      );
+    } else {
+      await Firebase.initializeApp();
+    }
     firebaseReady = true;
   } catch (_) {
     firebaseReady = false;
@@ -59,33 +98,25 @@ class ChatMessage {
     required this.text,
     required this.time,
     required this.isMine,
+    this.imagePath,
   });
 
   final String text;
   final String time;
   final bool isMine;
+  final String? imagePath;
 }
 
-class FamilyChat {
-  FamilyChat({
+class _MatchedContact {
+  const _MatchedContact({
+    required this.userId,
     required this.name,
-    required this.initials,
-    required this.color,
-    required this.lastMessage,
-    required this.time,
-    required this.unread,
-    required this.online,
-    required this.messages,
+    required this.phoneNumber,
   });
 
+  final String userId;
   final String name;
-  final String initials;
-  final Color color;
-  String lastMessage;
-  String time;
-  int unread;
-  final bool online;
-  final List<ChatMessage> messages;
+  final String phoneNumber;
 }
 
 class MessengerHome extends StatefulWidget {
@@ -102,9 +133,19 @@ class MessengerHome extends StatefulWidget {
 
 class _MessengerHomeState extends State<MessengerHome> {
   final _searchController = TextEditingController();
-  final List<FamilyChat> _chats = [];
+  final List<_MatchedContact> _matchedContacts = [];
+  ChatRepository? _chatRepository;
+  CallRepository? _callRepository;
   int _selectedTab = 0;
   String _search = '';
+  bool _isMatchingContacts = false;
+  bool _hasMatchedContacts = false;
+  bool _contactsPermissionBlocked = false;
+  String? _contactMatchingError;
+
+  ChatRepository get _repository =>
+      _chatRepository ??= ChatRepository();
+  CallRepository get _calls => _callRepository ??= CallRepository();
 
   @override
   void dispose() {
@@ -138,19 +179,24 @@ class _MessengerHomeState extends State<MessengerHome> {
     }
   }
 
-  void _openChat(FamilyChat chat) {
-    setState(() => chat.unread = 0);
+  void _openMatchedContact(_MatchedContact contact) {
+    _openConversation(contact.userId, contact.name);
+  }
+
+  void _openConversation(String otherUid, String name) {
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    if (!_useFirebaseEmulators || currentUid == null) {
+      _showNotice('Sign in to the local emulator before opening a chat.');
+      return;
+    }
+
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (context) => ChatScreen(
-          chat: chat,
-          onMessageSent: () {
-            setState(() {
-              chat.time = 'Now';
-              _chats.remove(chat);
-              _chats.insert(0, chat);
-            });
-          },
+        builder: (context) => FirestoreChatScreen(
+          repository: _repository,
+          currentUid: currentUid,
+          otherUid: otherUid,
+          otherName: name,
         ),
       ),
     );
@@ -258,9 +304,31 @@ class _MessengerHomeState extends State<MessengerHome> {
   }
 
   Widget _buildChatsPage() {
-    final filteredChats = _chats
-        .where((chat) => chat.name.toLowerCase().contains(_search.toLowerCase()))
-        .toList();
+    if (!_useFirebaseEmulators) {
+      return const _EmptyState(
+        icon: Icons.cloud_off_outlined,
+        title: 'Chats are in local test mode',
+        detail:
+            'Messaging uses the local Firebase emulator in this prototype. '
+            'No production chat data is accessed.',
+      );
+    }
+    if (!widget.firebaseReady) {
+      return const _EmptyState(
+        icon: Icons.cloud_off_outlined,
+        title: 'Firebase is not configured',
+        detail: 'Start the local Firebase emulators and restart the app.',
+      );
+    }
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    if (currentUid == null) {
+      return const _EmptyState(
+        icon: Icons.lock_outline_rounded,
+        title: 'Connect a test account',
+        detail: 'Sign in from Settings before starting a conversation.',
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -294,52 +362,6 @@ class _MessengerHomeState extends State<MessengerHome> {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(22, 3, 22, 11),
-          child: Row(
-            children: [
-              const Text(
-                'YOUR CIRCLE',
-                style: TextStyle(
-                  color: _muted,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                '${_chats.where((chat) => chat.online).length} online',
-                style: const TextStyle(color: _green, fontSize: 12),
-              ),
-            ],
-          ),
-        ),
-        SizedBox(
-          height: 82,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 17),
-            children: [
-              _CircleAvatar(
-                initials: '+',
-                color: const Color(0xFFE8F0EB),
-                label: 'Invite',
-                onTap: _inviteFamily,
-                isInvite: true,
-              ),
-              ..._chats.where((chat) => chat.online).map(
-                    (chat) => _CircleAvatar(
-                      initials: chat.initials,
-                      color: chat.color,
-                      label: chat.name,
-                      isOnline: true,
-                      onTap: () => _openChat(chat),
-                    ),
-                  ),
-            ],
-          ),
-        ),
-        Padding(
           padding: const EdgeInsets.fromLTRB(22, 12, 22, 8),
           child: Row(
             children: [
@@ -352,114 +374,500 @@ class _MessengerHomeState extends State<MessengerHome> {
                 ),
               ),
               const Spacer(),
-              Text(
-                '${filteredChats.length}',
-                style: const TextStyle(color: _muted, fontSize: 13),
-              ),
             ],
           ),
         ),
         Expanded(
-          child: filteredChats.isEmpty
-              ? _EmptyState(
+          child: StreamBuilder(
+            stream: _repository.watchConversations(currentUid),
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return _EmptyState(
+                  icon: Icons.error_outline_rounded,
+                  title: 'Could not load chats',
+                  detail: '${snapshot.error}',
+                );
+              }
+              if (!snapshot.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+
+              final conversations = snapshot.data!.docs.toList()
+                ..sort((first, second) {
+                  final firstTime = first.data()['updatedAt'];
+                  final secondTime = second.data()['updatedAt'];
+                  final firstDate = firstTime is Timestamp
+                      ? firstTime.toDate()
+                      : DateTime.fromMillisecondsSinceEpoch(0);
+                  final secondDate = secondTime is Timestamp
+                      ? secondTime.toDate()
+                      : DateTime.fromMillisecondsSinceEpoch(0);
+                  return secondDate.compareTo(firstDate);
+                });
+              final filteredConversations = conversations.where((document) {
+                final otherUid = _otherParticipant(document.data(), currentUid);
+                final name = otherUid == null
+                    ? ''
+                    : _contactNameForUid(otherUid) ?? 'Family member';
+                return name.toLowerCase().contains(_search.toLowerCase());
+              }).toList();
+
+              if (filteredConversations.isEmpty) {
+                return _EmptyState(
                   icon: Icons.chat_bubble_outline_rounded,
-                  title: _chats.isEmpty ? 'No conversations yet' : 'No chats found',
-                  detail: _chats.isEmpty
-                      ? 'Family accounts will appear here once connected.'
+                  title: conversations.isEmpty
+                      ? 'No conversations yet'
+                      : 'No chats found',
+                  detail: conversations.isEmpty
+                      ? 'Open a matched contact to start a conversation.'
                       : 'Try searching for another name.',
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                  itemCount: filteredChats.length,
-                  separatorBuilder: (context, index) =>
-                      const SizedBox(height: 2),
-                  itemBuilder: (context, index) {
-                    final chat = filteredChats[index];
-                    return _ChatTile(
-                      chat: chat,
-                      onTap: () => _openChat(chat),
+                );
+              }
+
+              return ListView.separated(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                itemCount: filteredConversations.length,
+                separatorBuilder: (context, index) =>
+                    const SizedBox(height: 2),
+                itemBuilder: (context, index) {
+                  final document = filteredConversations[index];
+                  final data = document.data();
+                  final otherUid = _otherParticipant(data, currentUid);
+                  if (otherUid == null) {
+                    return const ListTile(
+                      title: Text('Invalid conversation record'),
                     );
-                  },
-                ),
+                  }
+                  final name = _contactNameForUid(otherUid) ?? 'Family member';
+                  final lastMessage = data['lastMessage'];
+                  final updatedAt = data['updatedAt'];
+                  final timestamp = updatedAt is Timestamp
+                      ? TimeOfDay.fromDateTime(updatedAt.toDate()).format(context)
+                      : '';
+                  return ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: const Color(0xFFE8F0EB),
+                      child: Text(
+                        name[0].toUpperCase(),
+                        style: const TextStyle(color: _green),
+                      ),
+                    ),
+                    title: Text(name),
+                    subtitle: Text(
+                      lastMessage is String ? lastMessage : 'No messages yet',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Text(
+                      timestamp,
+                      style: const TextStyle(color: _muted, fontSize: 11),
+                    ),
+                    onTap: () => _openConversation(otherUid, name),
+                  );
+                },
+              );
+            },
+          ),
         ),
       ],
     );
   }
 
+  String? _otherParticipant(Map<String, dynamic> data, String currentUid) {
+    final members = data['members'];
+    if (members is! List) return null;
+    for (final member in members) {
+      if (member is String && member != currentUid) return member;
+    }
+    return null;
+  }
+
+  String? _contactNameForUid(String uid) {
+    for (final contact in _matchedContacts) {
+      if (contact.userId == uid) return contact.name;
+    }
+    return null;
+  }
+
   Widget _buildCallsPage() {
-    if (_chats.isEmpty) {
+    if (!_useFirebaseEmulators) {
       return const _EmptyState(
         icon: Icons.call_outlined,
-        title: 'No recent calls',
-        detail: 'Call history will appear here once accounts are connected.',
+        title: 'Calls are in local test mode',
+        detail:
+            'Voice and video calls use the local Firebase emulator in this '
+            'prototype. No production call data is accessed.',
       );
     }
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-      children: [
-        const Padding(
-          padding: EdgeInsets.fromLTRB(7, 7, 7, 12),
-          child: Text(
-            'Recent calls',
-            style: TextStyle(
-              color: _ink,
-              fontSize: 17,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-        ..._chats.take(4).map(
-              (chat) => _PersonTile(
-                chat: chat,
-                subtitle: chat.online ? 'Incoming · Today' : 'Outgoing · Yesterday',
-                trailing: IconButton(
-                  tooltip: 'Call ${chat.name}',
-                  onPressed: () => _showNotice(
-                    'Calling will be available when accounts are connected.',
-                  ),
-                  icon: const Icon(Icons.call_rounded, color: _green),
-                ),
-                onTap: () => _openChat(chat),
+    if (!widget.firebaseReady) {
+      return const _EmptyState(
+        icon: Icons.cloud_off_outlined,
+        title: 'Firebase is not configured',
+        detail: 'Start the local Firebase emulators and restart the app.',
+      );
+    }
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    if (currentUid == null) {
+      return const _EmptyState(
+        icon: Icons.lock_outline_rounded,
+        title: 'Connect a test account',
+        detail: 'Sign in from Settings to receive calls.',
+      );
+    }
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _calls.watchCallsFor(currentUid),
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return _EmptyState(
+            icon: Icons.error_outline_rounded,
+            title: 'Could not load calls',
+            detail: '${snapshot.error}',
+          );
+        }
+        if (!snapshot.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final now = DateTime.now();
+        final incomingCalls = snapshot.data!.docs
+            .where((document) {
+              final data = document.data();
+              final createdAt = data['createdAt'];
+              return data['status'] == 'ringing' &&
+                  createdAt is Timestamp &&
+                  now.difference(createdAt.toDate()).inSeconds < 45;
+            })
+            .toList();
+        if (incomingCalls.isEmpty) {
+          return const _EmptyState(
+            icon: Icons.call_outlined,
+            title: 'No incoming calls',
+            detail: 'Incoming voice and video calls appear here while the app is open.',
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(8),
+              child: Text(
+                'Calls connect peer-to-peer. Your network address may be visible '
+                'to the other caller. Calls require both apps to be open and may '
+                'not connect on restricted networks.',
+                style: TextStyle(color: _muted, height: 1.4),
               ),
             ),
-      ],
+            ...incomingCalls.map((document) {
+              final data = document.data();
+              final callerUid = data['callerUid'];
+              final mediaType = data['mediaType'];
+              if (callerUid is! String ||
+                  (mediaType != 'audio' && mediaType != 'video')) {
+                return const ListTile(
+                  title: Text('Invalid incoming call record'),
+                );
+              }
+              final name = _contactNameForUid(callerUid) ?? 'Family member';
+              return Card(
+                color: Colors.white,
+                child: ListTile(
+                  leading: Icon(
+                    mediaType == 'video' ? Icons.videocam : Icons.call,
+                    color: _green,
+                  ),
+                  title: Text(name),
+                  subtitle: Text('Incoming $mediaType call'),
+                  trailing: Wrap(
+                    children: [
+                      IconButton(
+                        tooltip: 'Decline call',
+                        onPressed: () => _declineCall(document.id),
+                        icon: const Icon(Icons.call_end, color: Colors.red),
+                      ),
+                      IconButton.filled(
+                        tooltip: 'Accept call',
+                        onPressed: () => _acceptCall(
+                          callId: document.id,
+                          currentUid: currentUid,
+                          callerUid: callerUid,
+                          callerName: name,
+                          mediaType: mediaType,
+                        ),
+                        icon: const Icon(Icons.call, color: Colors.white),
+                        style: IconButton.styleFrom(
+                          backgroundColor: _green,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<void> _declineCall(String callId) async {
+    try {
+      await _calls.finishCall(callId: callId, status: 'declined');
+    } catch (error) {
+      _showNotice('Could not decline call: $error');
+    }
+  }
+
+  void _acceptCall({
+    required String callId,
+    required String currentUid,
+    required String callerUid,
+    required String callerName,
+    required String mediaType,
+  }) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => WebRtcCallScreen(
+          repository: _calls,
+          callId: callId,
+          currentUid: currentUid,
+          otherUid: callerUid,
+          otherName: callerName,
+          mediaType: mediaType,
+          isCaller: false,
+        ),
+      ),
     );
   }
 
   Widget _buildPeoplePage() {
-    if (_chats.isEmpty) {
+    if (!_useFirebaseEmulators) {
       return const _EmptyState(
         icon: Icons.people_outline_rounded,
-        title: 'No family accounts yet',
-        detail: 'Family members will appear here once accounts are connected.',
+        title: 'Contact matching is in local test mode',
+        detail:
+            'No contacts are read or sent outside the local Firebase emulator. '
+            'Run the app with USE_FIREBASE_EMULATORS=true to test discovery.',
       );
     }
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
       children: [
-        const Padding(
-          padding: EdgeInsets.fromLTRB(7, 7, 7, 12),
-          child: Text(
-            'Stay close to your people',
-            style: TextStyle(
-              color: _muted,
-              fontSize: 14,
+        Card(
+          color: Colors.white,
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Find family members',
+                  style: TextStyle(
+                    color: _ink,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'After you choose to continue, up to 500 phone numbers are '
+                  'sent to Firebase only to check for registered accounts. '
+                  'Numbers and contact names are not stored by matching; '
+                  'names stay on this device.',
+                  style: TextStyle(color: _muted, height: 1.4),
+                ),
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: !widget.firebaseReady || _isMatchingContacts
+                      ? null
+                      : _matchDeviceContacts,
+                  icon: _isMatchingContacts
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.contacts_outlined),
+                  label: Text(
+                    _isMatchingContacts
+                        ? 'Checking contacts...'
+                        : 'Find family members',
+                  ),
+                ),
+              ],
             ),
           ),
         ),
-        ..._chats.map(
-              (chat) => _PersonTile(
-                chat: chat,
-                subtitle: chat.online ? 'Online now' : 'Family member',
-                trailing: const Icon(
-                  Icons.chevron_right_rounded,
-                  color: _muted,
-                ),
-                onTap: () => _openChat(chat),
+        if (!widget.firebaseReady)
+          const Padding(
+            padding: EdgeInsets.all(12),
+            child: Text(
+              'Firebase is not configured for this build. No contacts were read.',
+              style: TextStyle(color: _muted),
+            ),
+          ),
+        if (_contactMatchingError != null)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              _contactMatchingError!,
+              style: const TextStyle(color: Colors.red),
+            ),
+          ),
+        if (_contactsPermissionBlocked)
+          TextButton(
+            onPressed: FlutterContacts.permissions.openSettings,
+            child: const Text('Open contact permission settings'),
+          ),
+        if (_hasMatchedContacts && _matchedContacts.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(12),
+            child: Text(
+              'No family accounts matched the contacts on this device.',
+              style: TextStyle(color: _muted),
+            ),
+          ),
+        ..._matchedContacts.map(
+          (contact) => ListTile(
+            leading: CircleAvatar(
+              backgroundColor: const Color(0xFFE8F0EB),
+              child: Text(
+                contact.name.isEmpty ? '?' : contact.name[0].toUpperCase(),
+                style: const TextStyle(color: _green),
               ),
             ),
+            title: Text(contact.name),
+            subtitle: Text(contact.phoneNumber),
+            trailing: const Icon(Icons.verified_user_outlined, color: _green),
+            onTap: () => _openMatchedContact(contact),
+          ),
+        ),
       ],
     );
+  }
+
+  Future<void> _matchDeviceContacts() async {
+    if (!_useFirebaseEmulators) return;
+    if (FirebaseAuth.instance.currentUser == null) {
+      setState(() {
+        _contactMatchingError =
+            'Connect a test account from Settings before matching contacts.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isMatchingContacts = true;
+      _contactMatchingError = null;
+      _contactsPermissionBlocked = false;
+    });
+
+    try {
+      final permission = await FlutterContacts.permissions.request(
+        PermissionType.read,
+      );
+      if (permission != PermissionStatus.granted &&
+          permission != PermissionStatus.limited) {
+        if (mounted) {
+          setState(() {
+            _contactsPermissionBlocked =
+                permission == PermissionStatus.permanentlyDenied ||
+                    permission == PermissionStatus.restricted;
+            _contactMatchingError = _contactsPermissionBlocked
+                ? 'Contacts permission is blocked. Allow it in Android settings '
+                    'to continue.'
+                : 'Contacts permission was not granted. No contacts were read.';
+          });
+        }
+        return;
+      }
+
+      final contacts = await FlutterContacts.getAll(
+        properties: {ContactProperty.name, ContactProperty.phone},
+        limit: 500,
+      );
+      final namesByPhone = <String, String>{};
+      for (final contact in contacts) {
+        for (final phone in contact.phones) {
+          final normalized = normalizePhoneForMatching(phone.number);
+          if (normalized != null &&
+              (namesByPhone.containsKey(normalized) ||
+                  namesByPhone.length < 500)) {
+            namesByPhone.putIfAbsent(
+              normalized,
+              () => contact.displayName?.trim() ?? '',
+            );
+          }
+        }
+      }
+
+      final phoneNumbers = namesByPhone.keys.toList();
+      final matchesByUserId = <String, _MatchedContact>{};
+      final callable = FirebaseFunctions.instanceFor(
+        region: 'me-west1',
+      ).httpsCallable('matchContacts');
+
+      for (var start = 0; start < phoneNumbers.length; start += 100) {
+        final end = (start + 100).clamp(0, phoneNumbers.length);
+        final result = await callable.call(<String, Object?>{
+          'phoneNumbers': phoneNumbers.sublist(start, end),
+        });
+        final response = result.data;
+        if (response is! Map || response['matches'] is! List) {
+          throw const FormatException('Contact matching returned invalid data.');
+        }
+
+        for (final match in response['matches'] as List) {
+          if (match is! Map ||
+              match['userId'] is! String ||
+              match['phoneNumber'] is! String) {
+            throw const FormatException(
+              'Contact matching returned an invalid account record.',
+            );
+          }
+          final userId = match['userId'] as String;
+          final phoneNumber = match['phoneNumber'] as String;
+          final contactName = namesByPhone[phoneNumber];
+          matchesByUserId[userId] = _MatchedContact(
+            userId: userId,
+            name: contactName == null || contactName.isEmpty
+                ? phoneNumber
+                : contactName,
+            phoneNumber: phoneNumber,
+          );
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _matchedContacts
+            ..clear()
+            ..addAll(matchesByUserId.values);
+          _hasMatchedContacts = true;
+        });
+      }
+    } on FirebaseFunctionsException catch (error) {
+      if (mounted) {
+        setState(() {
+          _contactMatchingError =
+              error.message ?? 'Contact matching failed (${error.code}).';
+        });
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _contactMatchingError =
+              'Could not access contacts: ${error.message ?? error.code}.';
+        });
+      }
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _contactMatchingError = error.message);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _contactMatchingError = 'Could not match contacts: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _isMatchingContacts = false);
+    }
   }
 
   Widget _buildSettingsPage() {
@@ -749,276 +1157,37 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
-class _ChatTile extends StatelessWidget {
-  const _ChatTile({required this.chat, required this.onTap});
-
-  final FamilyChat chat;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(19),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 11),
-          child: Row(
-            children: [
-              _Avatar(
-                initials: chat.initials,
-                color: chat.color,
-                size: 52,
-                isOnline: chat.online,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            chat.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: _ink,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 15,
-                            ),
-                          ),
-                        ),
-                        Text(
-                          chat.time,
-                          style: TextStyle(
-                            color: chat.unread > 0 ? _green : _muted,
-                            fontSize: 11,
-                            fontWeight: chat.unread > 0
-                                ? FontWeight.w700
-                                : FontWeight.normal,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            chat.lastMessage,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: _muted,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ),
-                        if (chat.unread > 0) ...[
-                          const SizedBox(width: 8),
-                          Container(
-                            width: 21,
-                            height: 21,
-                            alignment: Alignment.center,
-                            decoration: const BoxDecoration(
-                              color: _green,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Text(
-                              '${chat.unread}',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _PersonTile extends StatelessWidget {
-  const _PersonTile({
-    required this.chat,
-    required this.subtitle,
-    required this.trailing,
-    required this.onTap,
-  });
-
-  final FamilyChat chat;
-  final String subtitle;
-  final Widget trailing;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(17),
-      child: ListTile(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(17)),
-        onTap: onTap,
-        leading: _Avatar(
-          initials: chat.initials,
-          color: chat.color,
-          size: 45,
-          isOnline: chat.online,
-        ),
-        title: Text(
-          chat.name,
-          style: const TextStyle(
-            color: _ink,
-            fontWeight: FontWeight.w700,
-            fontSize: 14,
-          ),
-        ),
-        subtitle: Text(
-          subtitle,
-          style: const TextStyle(color: _muted, fontSize: 12),
-        ),
-        trailing: trailing,
-      ),
-    );
-  }
-}
-
-class _CircleAvatar extends StatelessWidget {
-  const _CircleAvatar({
-    required this.initials,
-    required this.color,
-    required this.label,
-    required this.onTap,
-    this.isOnline = false,
-    this.isInvite = false,
-  });
-
-  final String initials;
-  final Color color;
-  final String label;
-  final VoidCallback onTap;
-  final bool isOnline;
-  final bool isInvite;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 68,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Column(
-          children: [
-            _Avatar(
-              initials: initials,
-              color: color,
-              size: 48,
-              isOnline: isOnline,
-              isInvite: isInvite,
-            ),
-            const SizedBox(height: 5),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: _muted, fontSize: 11),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Avatar extends StatelessWidget {
-  const _Avatar({
-    required this.initials,
-    required this.color,
-    required this.size,
-    this.isOnline = false,
-    this.isInvite = false,
-  });
-
-  final String initials;
-  final Color color;
-  final double size;
-  final bool isOnline;
-  final bool isInvite;
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        Container(
-          width: size,
-          height: size,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: color,
-            shape: BoxShape.circle,
-            border: isOnline
-                ? Border.all(color: Colors.white, width: 2)
-                : null,
-          ),
-          child: isInvite
-              ? const Icon(Icons.add_rounded, color: _green, size: 24)
-              : Text(
-                  initials,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: size * 0.36,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-        ),
-        if (isOnline)
-          Positioned(
-            right: 0,
-            bottom: 0,
-            child: Container(
-              width: 12,
-              height: 12,
-              decoration: BoxDecoration(
-                color: const Color(0xFF50B887),
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 2),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class ChatScreen extends StatefulWidget {
-  const ChatScreen({
-    required this.chat,
-    required this.onMessageSent,
+class FirestoreChatScreen extends StatefulWidget {
+  const FirestoreChatScreen({
+    required this.repository,
+    required this.currentUid,
+    required this.otherUid,
+    required this.otherName,
     super.key,
   });
 
-  final FamilyChat chat;
-  final VoidCallback onMessageSent;
+  final ChatRepository repository;
+  final String currentUid;
+  final String otherUid;
+  final String otherName;
 
   @override
-  State<ChatScreen> createState() => _ChatScreenState();
+  State<FirestoreChatScreen> createState() => _FirestoreChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> {
+class _FirestoreChatScreenState extends State<FirestoreChatScreen> {
   final _messageController = TextEditingController();
   final _scrollController = ScrollController();
+  final _imagePicker = ImagePicker();
+  String? _conversationId;
+  String? _error;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _prepareConversation();
+  }
 
   @override
   void dispose() {
@@ -1027,111 +1196,226 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
-  String _currentTime() {
-    final now = TimeOfDay.now();
-    final hour = now.hourOfPeriod == 0 ? 12 : now.hourOfPeriod;
-    final minute = now.minute.toString().padLeft(2, '0');
-    return '$hour:$minute ${now.period == DayPeriod.am ? 'AM' : 'PM'}';
+  Future<void> _prepareConversation() async {
+    try {
+      final conversationId = await widget.repository.ensureConversation(
+        currentUid: widget.currentUid,
+        otherUid: widget.otherUid,
+      );
+      if (mounted) setState(() => _conversationId = conversationId);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = 'Could not open this conversation: $error');
+      }
+    }
   }
 
-  void _sendMessage() {
+  Future<void> _sendMessage() async {
     final text = _messageController.text.trim();
-    if (text.isEmpty) return;
-    final time = _currentTime();
+    final conversationId = _conversationId;
+    if (text.isEmpty || conversationId == null || _sending) return;
+
     setState(() {
-      widget.chat.messages.add(
-        ChatMessage(text: text, time: time, isMine: true),
+      _sending = true;
+      _error = null;
+    });
+    try {
+      await widget.repository.sendTextMessage(
+        conversationId: conversationId,
+        senderUid: widget.currentUid,
+        text: text,
       );
-      widget.chat.lastMessage = text;
-      widget.chat.time = 'Now';
       _messageController.clear();
-    });
-    widget.onMessageSent();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-        );
-      }
-    });
+    } catch (error) {
+      if (mounted) setState(() => _error = 'Could not send message: $error');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _pickAndSendImage() async {
+    final conversationId = _conversationId;
+    if (conversationId == null || _sending) return;
+
+    try {
+      final image = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 82,
+      );
+      if (image == null || !mounted) return;
+
+      setState(() {
+        _sending = true;
+        _error = null;
+      });
+      await widget.repository.sendImageMessage(
+        conversationId: conversationId,
+        senderUid: widget.currentUid,
+        image: image,
+      );
+    } catch (error) {
+      if (mounted) setState(() => _error = 'Could not send photo: $error');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _startCall(String mediaType) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Start ${mediaType == 'video' ? 'video' : 'voice'} call?'),
+        content: const Text(
+          'Calls connect directly between devices. Your network address may be '
+          'visible to the other caller. Calls work only while both apps are open '
+          'and may fail on some networks.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final conversationId = _conversationId;
+    if (conversationId == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => WebRtcCallScreen(
+          repository: CallRepository(),
+          conversationId: conversationId,
+          currentUid: widget.currentUid,
+          otherUid: widget.otherUid,
+          otherName: widget.otherName,
+          mediaType: mediaType,
+          isCaller: true,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final chat = widget.chat;
+    final conversationId = _conversationId;
     return Scaffold(
       appBar: AppBar(
         backgroundColor: _canvas,
         surfaceTintColor: Colors.transparent,
-        leading: IconButton(
-          tooltip: 'Back',
-          onPressed: () => Navigator.of(context).pop(),
-          icon: const Icon(Icons.arrow_back_rounded, color: _ink),
-        ),
-        titleSpacing: 0,
-        title: Row(
-          children: [
-            _Avatar(
-              initials: chat.initials,
-              color: chat.color,
-              size: 38,
-              isOnline: chat.online,
-            ),
-            const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  chat.name,
-                  style: const TextStyle(
-                    color: _ink,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                Text(
-                  chat.online ? 'Online now' : 'Family',
-                  style: const TextStyle(color: _muted, fontSize: 11),
-                ),
-              ],
-            ),
-          ],
+        title: Text(
+          widget.otherName,
+          style: const TextStyle(
+            color: _ink,
+            fontSize: 17,
+            fontWeight: FontWeight.w700,
+          ),
         ),
         actions: [
           IconButton(
-            tooltip: 'Call',
-            onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Calls will be available when accounts are connected.'),
-                behavior: SnackBarBehavior.floating,
-              ),
-            ),
+            tooltip: 'Voice call',
+            onPressed: () => _startCall('audio'),
             icon: const Icon(Icons.call_outlined, color: _green),
           ),
-          const SizedBox(width: 6),
+          IconButton(
+            tooltip: 'Video call',
+            onPressed: () => _startCall('video'),
+            icon: const Icon(Icons.videocam_outlined, color: _green),
+          ),
         ],
       ),
       body: Column(
         children: [
           Expanded(
-            child: ListView.builder(
-              controller: _scrollController,
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
-              itemCount: chat.messages.length + 1,
-              itemBuilder: (context, index) {
-                if (index == 0) {
-                  return const Padding(
-                    padding: EdgeInsets.only(bottom: 22),
-                    child: Center(child: _DateChip()),
-                  );
-                }
-                final message = chat.messages[index - 1];
-                return _MessageBubble(message: message);
-              },
-            ),
+            child: _error != null && conversationId == null
+                ? _EmptyState(
+                    icon: Icons.error_outline_rounded,
+                    title: 'Conversation unavailable',
+                    detail: _error!,
+                  )
+                : conversationId == null
+                    ? const Center(child: CircularProgressIndicator())
+                    : StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                        stream:
+                            widget.repository.watchMessages(conversationId),
+                        builder: (context, snapshot) {
+                          if (snapshot.hasError) {
+                            return _EmptyState(
+                              icon: Icons.error_outline_rounded,
+                              title: 'Could not load messages',
+                              detail: '${snapshot.error}',
+                            );
+                          }
+                          if (!snapshot.hasData) {
+                            return const Center(
+                              child: CircularProgressIndicator(),
+                            );
+                          }
+                          final messages = snapshot.data!.docs;
+                          if (messages.isEmpty) {
+                            return const _EmptyState(
+                              icon: Icons.chat_bubble_outline_rounded,
+                              title: 'Say hello',
+                              detail: 'Messages in this conversation appear here.',
+                            );
+                          }
+                          return ListView.builder(
+                            controller: _scrollController,
+                            padding: const EdgeInsets.fromLTRB(16, 16, 16, 18),
+                            itemCount: messages.length,
+                            itemBuilder: (context, index) {
+                              final data = messages[index].data();
+                              final senderUid = data['senderId'];
+                              final type = data['type'];
+                              if (senderUid is! String || type is! String) {
+                                return const ListTile(
+                                  title: Text('Invalid message record'),
+                                );
+                              }
+                              final text = data['text'];
+                              final imagePath = data['imagePath'];
+                              if ((type == 'text' && text is! String) ||
+                                  (type == 'image' && imagePath is! String) ||
+                                  (type != 'text' && type != 'image')) {
+                                return const ListTile(
+                                  title: Text('Unsupported message record'),
+                                );
+                              }
+                              final createdAt = data['createdAt'];
+                              final time = createdAt is Timestamp
+                                  ? TimeOfDay.fromDateTime(
+                                      createdAt.toDate(),
+                                    ).format(context)
+                                  : 'Sending';
+                              return _MessageBubble(
+                                message: ChatMessage(
+                                  text: type == 'image' ? 'Photo' : text as String,
+                                  time: time,
+                                  isMine: senderUid == widget.currentUid,
+                                  imagePath:
+                                      type == 'image' ? imagePath as String : null,
+                                ),
+                              );
+                            },
+                          );
+                        },
+                      ),
           ),
+          if (_error != null && conversationId != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                _error!,
+                style: const TextStyle(color: Colors.red),
+              ),
+            ),
           SafeArea(
             top: false,
             child: Padding(
@@ -1139,16 +1423,27 @@ class _ChatScreenState extends State<ChatScreen> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
+                  IconButton(
+                    tooltip: 'Choose a photo',
+                    onPressed: conversationId == null || _sending
+                        ? null
+                        : _pickAndSendImage,
+                    icon: const Icon(
+                      Icons.add_photo_alternate_outlined,
+                      color: _green,
+                    ),
+                  ),
                   Expanded(
                     child: TextField(
                       key: const ValueKey('message-input'),
                       controller: _messageController,
+                      enabled: conversationId != null && !_sending,
                       textCapitalization: TextCapitalization.sentences,
                       minLines: 1,
                       maxLines: 5,
                       onSubmitted: (_) => _sendMessage(),
                       decoration: InputDecoration(
-                        hintText: 'Write a message…',
+                        hintText: 'Write a message',
                         hintStyle: const TextStyle(color: _muted),
                         filled: true,
                         fillColor: Colors.white,
@@ -1167,8 +1462,19 @@ class _ChatScreenState extends State<ChatScreen> {
                   IconButton.filled(
                     key: const ValueKey('send-message'),
                     tooltip: 'Send message',
-                    onPressed: _sendMessage,
-                    icon: const Icon(Icons.arrow_upward_rounded),
+                    onPressed: conversationId == null || _sending
+                        ? null
+                        : _sendMessage,
+                    icon: _sending
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.arrow_upward_rounded),
                     style: IconButton.styleFrom(
                       backgroundColor: _green,
                       foregroundColor: Colors.white,
@@ -1180,32 +1486,6 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _DateChip extends StatelessWidget {
-  const _DateChip();
-
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        child: Text(
-          'TODAY',
-          style: TextStyle(
-            color: _muted,
-            fontSize: 10,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 0.8,
-          ),
-        ),
       ),
     );
   }
@@ -1241,14 +1521,16 @@ class _MessageBubble extends StatelessWidget {
           children: [
             Align(
               alignment: Alignment.centerLeft,
-              child: Text(
-                message.text,
-                style: TextStyle(
-                  color: mine ? Colors.white : _ink,
-                  fontSize: 14,
-                  height: 1.35,
-                ),
-              ),
+              child: message.imagePath == null
+                  ? Text(
+                      message.text,
+                      style: TextStyle(
+                        color: mine ? Colors.white : _ink,
+                        fontSize: 14,
+                        height: 1.35,
+                      ),
+                    )
+                  : _PrivateChatImage(imagePath: message.imagePath!),
             ),
             const SizedBox(height: 4),
             Text(
@@ -1261,6 +1543,75 @@ class _MessageBubble extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _PrivateChatImage extends StatefulWidget {
+  const _PrivateChatImage({required this.imagePath});
+
+  final String imagePath;
+
+  @override
+  State<_PrivateChatImage> createState() => _PrivateChatImageState();
+}
+
+class _PrivateChatImageState extends State<_PrivateChatImage> {
+  late Future<Uint8List?> _imageData;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadImage();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PrivateChatImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.imagePath != widget.imagePath) _loadImage();
+  }
+
+  void _loadImage() {
+    _imageData = FirebaseStorage.instance
+        .ref(widget.imagePath)
+        .getData(10 * 1024 * 1024);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: _imageData,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const SizedBox(
+            width: 220,
+            height: 150,
+            child: Center(child: Icon(Icons.broken_image_outlined)),
+          );
+        }
+        final bytes = snapshot.data;
+        if (bytes == null) {
+          return const SizedBox(
+            width: 220,
+            height: 150,
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Image.memory(
+            bytes,
+            width: 220,
+            height: 180,
+            fit: BoxFit.cover,
+            errorBuilder: (context, error, stackTrace) => const SizedBox(
+              width: 220,
+              height: 150,
+              child: Center(child: Icon(Icons.broken_image_outlined)),
+            ),
+          ),
+        );
+      },
     );
   }
 }

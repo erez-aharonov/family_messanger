@@ -1,0 +1,32 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /conversations/{conversationId}/{messageId} {
+      function isMember() {
+        return request.auth != null
+          && firestore.get(
+            /databases/(default)/documents/conversations/$(conversationId)
+          ).data.members.hasAny([request.auth.uid]);
+      }
+
+      function messageExists() {
+        return firestore.exists(
+          /databases/(default)/documents/conversations/$(conversationId)/messages/$(messageId)
+        );
+      }
+
+      allow read: if isMember()
+        && messageExists()
+        && firestore.get(
+          /databases/(default)/documents/conversations/$(conversationId)/messages/$(messageId)
+        ).data.imagePath == 'conversations/' + conversationId + '/' + messageId;
+      allow create: if isMember()
+        && !messageExists()
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType.matches('^image/(jpeg|png|webp)$');
+      allow delete: if isMember() && !messageExists();
+      allow update: if false;
+    }
+  }
+}

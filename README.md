@@ -1,10 +1,10 @@
 # Family Messenger
 
-A family-focused Android messenger demo built with Flutter. It includes sample
-conversations, searchable chats, family contacts, recent calls, and a working
-local message composer. Messages are kept in memory for the current app session;
-real messaging between phones, accounts, and calls need a backend and are not
-included in this demo.
+A family-focused Android messenger prototype built with Flutter. Phone sign-in
+and installation records use Firebase. The local prototype supports contact
+matching, private one-to-one text/photo messages, and foreground voice/video
+calls through Firebase emulators. These features are not enabled against
+production Firebase.
 
 ## Run on Android
 
@@ -50,11 +50,60 @@ Install records are written to `installed_users/{firebaseUid}` and contain:
 - Last-seen timestamp
 - Android platform
 
-Deploy the included rules with:
+The Firestore rules include member-only chat and call signaling access. They
+are prototypes and have not been deployed. Do not deploy them to production
+without a separate rules review and explicit approval.
+
+## Local messaging, photos, and calls
+
+These features are deliberately disabled against production. Contact matching
+reads contacts only after the user taps **Find family members** and grants
+Android contacts permission. It sends up to 500 normalized phone numbers to
+the local Functions emulator; names stay on the device and submitted numbers
+are not persisted.
+
+Text messages are stored in Firestore and photos in Storage. Rules restrict
+both to conversation members. Photos are limited to 10 MB. Chat content is
+not end-to-end encrypted.
+
+Calls use WebRTC with a public STUN server and no TURN relay. Calls require
+both apps to be open, may fail on restrictive networks, and can expose a
+caller’s network address to the other participant. Incoming-call notifications
+while the app is in the background are not implemented.
+
+Use Node.js 22, a JDK 25 or later (required by the installed Firebase CLI),
+and the Firebase CLI. From the project root, start only the local services
+with a demo project ID:
 
 ```powershell
-firebase deploy --only firestore:rules
+Set-Location functions
+npm install
+npm test
+Set-Location ..
+firebase emulators:start --project demo-family-messenger --only auth,firestore,functions,storage
 ```
+
+In another terminal, run the app with emulator routing enabled:
+
+```powershell
+flutter run --dart-define=USE_FIREBASE_EMULATORS=true
+```
+
+The Android emulator connects through `10.0.2.2` by default. For a physical
+Android phone connected over USB, forward the emulator ports and set the host:
+
+```powershell
+adb reverse tcp:9099 tcp:9099
+adb reverse tcp:8080 tcp:8080
+adb reverse tcp:5001 tcp:5001
+adb reverse tcp:9199 tcp:9199
+flutter run --dart-define=USE_FIREBASE_EMULATORS=true --dart-define=FIREBASE_EMULATOR_HOST=127.0.0.1
+```
+
+Emulator mode uses a demo Firebase project ID and routes Auth, Firestore,
+Functions, and Storage to localhost, so it does not read or write production
+Firebase data. Do not deploy Functions or rules without reviewing App Check,
+Firestore/Storage rules, call signaling, and Firebase billing requirements.
 
 ## Invite family by SMS
 
